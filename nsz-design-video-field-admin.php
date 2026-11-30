@@ -121,6 +121,25 @@ function nsz_design_video_field_settings_page() {
     $nsz_cfstream_global_api_key_field   = 'nsz_cfstream_global_api_key';
     $nsz_cfstream_account_id_field       = 'nsz_cfstream_account_id';
     $nsz_cfstream_account_email_field    = 'nsz_cfstream_account_email';
+    $nsz_cfstream_caption_language_field = 'nsz_cfstream_caption_language';
+
+    // Must stay in sync with get_supported_caption_languages() in
+    // class-nsz-acf-field-cloudflare-stream.php — the set of languages
+    // Cloudflare Stream supports for AI-generated captions.
+    $nsz_cfstream_caption_languages = array(
+        'cs' => __( 'Czech', 'cloudflare-stream' ),
+        'nl' => __( 'Dutch', 'cloudflare-stream' ),
+        'en' => __( 'English', 'cloudflare-stream' ),
+        'fr' => __( 'French', 'cloudflare-stream' ),
+        'de' => __( 'German', 'cloudflare-stream' ),
+        'it' => __( 'Italian', 'cloudflare-stream' ),
+        'ja' => __( 'Japanese', 'cloudflare-stream' ),
+        'ko' => __( 'Korean', 'cloudflare-stream' ),
+        'pl' => __( 'Polish', 'cloudflare-stream' ),
+        'pt' => __( 'Portuguese', 'cloudflare-stream' ),
+        'ru' => __( 'Russian', 'cloudflare-stream' ),
+        'es' => __( 'Spanish', 'cloudflare-stream' ),
+    );
 
     if (isset($_POST['submitted']) && $_POST['submitted'] === 'Y') {
         if (!isset($_POST['nsz_video_settings_nonce']) ||
@@ -171,6 +190,15 @@ function nsz_design_video_field_settings_page() {
                 : '';
         update_option($nsz_cfstream_account_email_field, $nsz_cfstream_account_email_value);
 
+        // Save caption language (plain text, validated against the supported list)
+        $submitted_caption_language = isset($_POST[$nsz_cfstream_caption_language_field])
+            ? sanitize_text_field($_POST[$nsz_cfstream_caption_language_field])
+            : 'en';
+        $nsz_cfstream_caption_language_value = array_key_exists($submitted_caption_language, $nsz_cfstream_caption_languages)
+            ? $submitted_caption_language
+            : 'en';
+        update_option($nsz_cfstream_caption_language_field, $nsz_cfstream_caption_language_value);
+
         set_transient( $rate_key, true, 5 );
 
         add_settings_error(
@@ -186,6 +214,10 @@ function nsz_design_video_field_settings_page() {
     $nsz_cfstream_global_api_key_value  = nsz_decrypt_value(get_option($nsz_cfstream_global_api_key_field, ''));
     $nsz_cfstream_account_id_value      = nsz_decrypt_value(get_option($nsz_cfstream_account_id_field, ''));
     $nsz_cfstream_account_email_value   = nsz_decrypt_value(get_option($nsz_cfstream_account_email_field, ''));
+    $nsz_cfstream_caption_language_value = get_option($nsz_cfstream_caption_language_field, 'en');
+    if ( ! array_key_exists( $nsz_cfstream_caption_language_value, $nsz_cfstream_caption_languages ) ) {
+        $nsz_cfstream_caption_language_value = 'en';
+    }
 
     $wordmark_url = esc_url(plugins_url('assets/wordmark.svg', __FILE__));
 
@@ -312,6 +344,27 @@ function nsz_design_video_field_settings_page() {
                         </div>
                     </div>
 
+                    <div class="nsz-design-video-row">
+                        <div>
+                            <label for="<?php echo esc_attr($nsz_cfstream_caption_language_field); ?>">
+                                <?php esc_html_e('Caption Language:'); ?>
+                            </label>
+                            <select
+                                    id="<?php echo esc_attr($nsz_cfstream_caption_language_field); ?>"
+                                    name="<?php echo esc_attr($nsz_cfstream_caption_language_field); ?>">
+                                <?php foreach ($nsz_cfstream_caption_languages as $lang_code => $lang_label) : ?>
+                                    <option value="<?php echo esc_attr($lang_code); ?>" <?php selected($nsz_cfstream_caption_language_value, $lang_code); ?>>
+                                        <?php echo esc_html($lang_label); ?>
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                            <br><br>
+                            <span class="small">
+                                <?php esc_html_e('The spoken language used for automatically-generated video captions, applied site-wide.'); ?>
+                            </span>
+                        </div>
+                    </div>
+
                     <footer class="nsz-design-video-footer">
                         <input type="hidden" name="submitted" value="Y">
                         <div class="submit">
@@ -362,4 +415,29 @@ function nsz_design_video_field_menu_item() {
     );
 }
 
+/**
+ * The settings page markup relies on field.css (header/card/row styles), but that
+ * stylesheet is normally only enqueued by ACF on acf_form()/ACF-admin screens via
+ * acf/input/admin_enqueue_scripts — which never fires here. Load it explicitly,
+ * scoped to just this page.
+ *
+ * add_options_page() always produces a hook suffix of "settings_page_{menu_slug}";
+ * this is a stable WordPress convention, not something derived dynamically.
+ */
+function nsz_design_video_field_settings_enqueue_styles( $hook ) {
+    if ( $hook !== 'settings_page_nsz_design_video_field_settings' ) {
+        return;
+    }
+
+    $plugin_data = get_plugin_data( plugin_dir_path( __FILE__ ) . 'nsz-design-video-field.php' );
+
+    wp_enqueue_style(
+            'nsz-design-video-field-settings',
+            plugins_url( 'acf-cloudflare-stream/assets/css/field.css', __FILE__ ),
+            array(),
+            $plugin_data['Version'] ?? '1.0'
+    );
+}
+
 add_action('admin_menu', 'nsz_design_video_field_menu_item');
+add_action('admin_enqueue_scripts', 'nsz_design_video_field_settings_enqueue_styles');

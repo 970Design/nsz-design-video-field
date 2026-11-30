@@ -77,7 +77,8 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
 		    'default_muted' => 0,
 		    'default_controls' => 0,
 		    'default_loop' => 0,
-				'default_play_scrolled_into_view' => 0,
+			'default_play_scrolled_into_view' => 0,
+		    'enable_auto_captions' => 0,
 	    );
 
         /**
@@ -114,6 +115,9 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
         add_action( 'wp_ajax_nsz_cfstream_get_video',        array( $this, 'ajax_get_video' ) );
         add_action( 'wp_ajax_nsz_cfstream_delete_video',     array( $this, 'ajax_delete_video' ) );
         add_action( 'wp_ajax_nsz_cfstream_create_upload_url', array( $this, 'ajax_create_upload_url' ) );
+        add_action( 'wp_ajax_nsz_cfstream_generate_captions', array( $this, 'ajax_generate_captions' ) );
+        add_action( 'wp_ajax_nsz_cfstream_list_captions',     array( $this, 'ajax_list_captions' ) );
+        add_action( 'wp_ajax_nsz_cfstream_delete_caption',    array( $this, 'ajax_delete_caption' ) );
 
         parent::__construct();
     }
@@ -152,6 +156,24 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
     }
 
     /**
+     * Throttles a cost-incurring or state-mutating AJAX action per user.
+     *
+     * Sends a JSON error and exits if the same user calls $action_key again
+     * before $seconds has elapsed. Intended as server-side backstop against
+     * accidental or scripted rapid-fire requests (e.g. double-clicks, retries).
+     *
+     * @param string $action_key Unique key for the action being throttled.
+     * @param int    $seconds    Minimum seconds between calls.
+     */
+    private function throttle_ajax_action( $action_key, $seconds = 5 ) {
+        $transient_key = 'nsz_cfstream_rl_' . md5( $action_key . '_' . get_current_user_id() );
+        if ( get_transient( $transient_key ) ) {
+            wp_send_json_error( 'Please wait a moment before trying again.', 429 );
+        }
+        set_transient( $transient_key, true, $seconds );
+    }
+
+    /**
      * AJAX proxy: list all videos in the account.
      */
     public function ajax_list_videos() {
@@ -182,11 +204,7 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Unauthorized', 403 );
         }
 
-        $video_id = sanitize_text_field( $_POST['video_id'] ?? '' );
-        if ( empty( $video_id ) || ! preg_match( '/^[a-f0-9]{32}$/', $video_id ) ) {
-            wp_send_json_error( 'Invalid video_id', 400 );
-        }
-
+        $video_id   = $this->get_posted_video_id();
         $account_id = $this->get_cf_account_id();
         $response   = wp_remote_get(
             "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}",
@@ -209,11 +227,7 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Unauthorized', 403 );
         }
 
-        $video_id = sanitize_text_field( $_POST['video_id'] ?? '' );
-        if ( empty( $video_id ) || ! preg_match( '/^[a-f0-9]{32}$/', $video_id ) ) {
-            wp_send_json_error( 'Invalid video_id', 400 );
-        }
-
+        $video_id   = $this->get_posted_video_id();
         $account_id = $this->get_cf_account_id();
         $response   = wp_remote_request(
             "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}",
@@ -235,16 +249,17 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
      */
     public function ajax_create_upload_url() {
         check_ajax_referer( 'nsz_cfstream_ajax', 'nonce' );
-        if ( ! current_user_can( 'edit_posts' ) ) {
+        if ( ! current_user_can( 'upload_files' ) ) {
             wp_send_json_error( 'Unauthorized', 403 );
         }
+        $this->throttle_ajax_action( 'create_upload_url', 2 );
 
         $account_id = $this->get_cf_account_id();
 
         $body = array( 'maxDurationSeconds' => 21600 );
-        $file_name = sanitize_text_field( $_POST['file_name'] ?? '' );
+        $file_name = sanitize_file_name( $_POST['file_name'] ?? '' );
         if ( ! empty( $file_name ) ) {
-            $body['meta'] = array( 'name' => $file_name );
+            $body['meta'] = array( 'name' => substr( $file_name, 0, 255 ) );
         }
 
         $response   = wp_remote_post(
@@ -257,6 +272,129 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
                 'body'    => json_encode( $body ),
                 'timeout' => 30,
             )
+        );
+
+        if ( is_wp_error( $response ) ) {
+            wp_send_json_error( 'Failed to connect to Cloudflare API.' );
+        }
+
+        $this->send_validated_json( $response );
+    }
+
+    /**
+     * Returns the language codes Cloudflare Stream supports for AI-generated captions.
+     *
+     * @return string[]
+     */
+    private function get_supported_caption_languages() {
+        return array( 'cs', 'nl', 'en', 'fr', 'de', 'it', 'ja', 'ko', 'pl', 'pt', 'ru', 'es' );
+    }
+
+    /**
+     * Returns the site-wide spoken-language setting for caption generation.
+     *
+     * @return string
+     */
+    private function get_global_caption_language() {
+        $language = get_option( 'nsz_cfstream_caption_language', 'en' );
+        return in_array( $language, $this->get_supported_caption_languages(), true ) ? $language : 'en';
+    }
+
+    /**
+     * Validates and returns the posted video_id, or sends a JSON error and exits.
+     *
+     * @return string
+     */
+    private function get_posted_video_id() {
+        $video_id = sanitize_text_field( $_POST['video_id'] ?? '' );
+        if ( empty( $video_id ) || ! preg_match( '/^[a-f0-9]{32}$/', $video_id ) ) {
+            wp_send_json_error( 'Invalid video_id', 400 );
+        }
+        return $video_id;
+    }
+
+    /**
+     * Validates and returns the posted caption language, or sends a JSON error and exits.
+     *
+     * @return string
+     */
+    private function get_posted_caption_language() {
+        $language = sanitize_text_field( $_POST['language'] ?? '' );
+        if ( ! in_array( $language, $this->get_supported_caption_languages(), true ) ) {
+            wp_send_json_error( 'Unsupported caption language', 400 );
+        }
+        return $language;
+    }
+
+    /**
+     * AJAX proxy: list the captions associated with a video.
+     */
+    public function ajax_list_captions() {
+        check_ajax_referer( 'nsz_cfstream_ajax', 'nonce' );
+        if ( ! current_user_can( 'edit_posts' ) ) {
+            wp_send_json_error( 'Unauthorized', 403 );
+        }
+
+        $video_id   = $this->get_posted_video_id();
+        $account_id = $this->get_cf_account_id();
+        $response   = wp_remote_get(
+            "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}/captions",
+            array( 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
+        );
+
+        if ( is_wp_error( $response ) ) {
+            wp_send_json_error( 'Failed to connect to Cloudflare API.' );
+        }
+
+        $this->send_validated_json( $response );
+    }
+
+    /**
+     * AJAX proxy: generate AI speech-to-text captions for a video.
+     *
+     * The video must already be fully processed (readyToStream) on Cloudflare's
+     * end before this will succeed.
+     */
+    public function ajax_generate_captions() {
+        check_ajax_referer( 'nsz_cfstream_ajax', 'nonce' );
+        if ( ! current_user_can( 'upload_files' ) ) {
+            wp_send_json_error( 'Unauthorized', 403 );
+        }
+
+        $video_id   = $this->get_posted_video_id();
+        $language   = $this->get_posted_caption_language();
+        $this->throttle_ajax_action( 'generate_captions_' . $video_id . '_' . $language, 10 );
+
+        $account_id = $this->get_cf_account_id();
+        $response   = wp_remote_post(
+            "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}/captions/{$language}/generate",
+            array( 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
+        );
+
+        if ( is_wp_error( $response ) ) {
+            wp_send_json_error( 'Failed to connect to Cloudflare API.' );
+        }
+
+        $this->send_validated_json( $response );
+    }
+
+    /**
+     * AJAX proxy: delete a caption, e.g. before regenerating one that errored.
+     */
+    public function ajax_delete_caption() {
+        check_ajax_referer( 'nsz_cfstream_ajax', 'nonce' );
+        if ( ! current_user_can( 'upload_files' ) ) {
+            wp_send_json_error( 'Unauthorized', 403 );
+        }
+
+        $video_id   = $this->get_posted_video_id();
+        $language   = $this->get_posted_caption_language();
+        $this->throttle_ajax_action( 'delete_caption_' . $video_id . '_' . $language, 5 );
+
+        $account_id = $this->get_cf_account_id();
+        $response   = wp_remote_request(
+            "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}/captions/{$language}",
+            array( 'method' => 'DELETE', 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
         );
 
         if ( is_wp_error( $response ) ) {
@@ -397,6 +535,17 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
 		    )
 	    );
 
+	    acf_render_field_setting(
+		    $field,
+		    array(
+			    'label'			=> __( 'Enable Automatic Captions','cloudflare-stream' ),
+			    'instructions'	=> __( 'Automatically generate captions via Cloudflare Stream\'s AI speech-to-text as soon as a new video finishes uploading. A "Generate Captions" button is also always available on uploaded videos. The spoken language is configured site-wide on the 970 Design Video Field settings page.','cloudflare-stream' ),
+			    'type'			=> 'true_false',
+			    'name'			=> 'enable_auto_captions',
+			    'ui'            => 1,
+		    )
+	    );
+
         // To render field settings on other tabs in ACF 6.0+:
         // https://www.advancedcustomfields.com/resources/adding-custom-settings-fields/#moving-field-setting
     }
@@ -465,13 +614,16 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
 			$hide_options = $field['hide_options'] ?? false;
 			$hide_file_info = $field['hide_file_info'] ?? false;
 
+			$enable_auto_captions = $field['enable_auto_captions'] ?? 0;
+			$caption_language = $this->get_global_caption_language();
+
 			$is_video_uploaded = false;
 			if ($hls || $dash || $thumbnail || $preview) {
 				$is_video_uploaded = true;
 			}
 			?>
 
-			<div class="cloudflare-stream-wrapper">
+			<div class="cloudflare-stream-wrapper" data-enable-auto-captions="<?php echo $enable_auto_captions ? 1 : 0; ?>" data-caption-language="<?php echo esc_attr($caption_language); ?>">
 
 				<div class="wrap-upper-nav">
 					<div class="wrap-browse-field">
@@ -585,6 +737,11 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
 								</div>
 							<?php endif; ?>
 						</div>
+					</div>
+
+					<div class="cloudflare-video-captions-action">
+						<button class="nsz-cloudflare-stream-generate-captions button-secondary" type="button">Generate Captions</button>
+						<span class="cloudflare-stream-captions-status" role="status" aria-live="polite"></span>
 					</div>
 
 				</div>
