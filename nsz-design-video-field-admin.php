@@ -123,9 +123,7 @@ function nsz_design_video_field_settings_page() {
     $nsz_cfstream_account_email_field    = 'nsz_cfstream_account_email';
     $nsz_cfstream_caption_language_field = 'nsz_cfstream_caption_language';
 
-    // Must stay in sync with get_supported_caption_languages() in
-    // class-nsz-acf-field-cloudflare-stream.php — the set of languages
-    // Cloudflare Stream supports for AI-generated captions.
+    // Must match get_supported_caption_languages() in class-nsz-acf-field-cloudflare-stream.php.
     $nsz_cfstream_caption_languages = array(
         'cs' => __( 'Czech', 'cloudflare-stream' ),
         'nl' => __( 'Dutch', 'cloudflare-stream' ),
@@ -416,13 +414,11 @@ function nsz_design_video_field_menu_item() {
 }
 
 /**
- * The settings page markup relies on field.css (header/card/row styles), but that
- * stylesheet is normally only enqueued by ACF on acf_form()/ACF-admin screens via
- * acf/input/admin_enqueue_scripts — which never fires here. Load it explicitly,
- * scoped to just this page.
+ * The settings page relies on field.css, but ACF only auto-enqueues it on its own
+ * admin screens, not here — so load it explicitly, scoped to just this page.
  *
- * add_options_page() always produces a hook suffix of "settings_page_{menu_slug}";
- * this is a stable WordPress convention, not something derived dynamically.
+ * The hook suffix is a stable WordPress convention (add_options_page() always
+ * produces "settings_page_{menu_slug}"), not something derived dynamically.
  */
 function nsz_design_video_field_settings_enqueue_styles( $hook ) {
     if ( $hook !== 'settings_page_nsz_design_video_field_settings' ) {

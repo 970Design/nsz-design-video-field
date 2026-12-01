@@ -156,11 +156,8 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
     }
 
     /**
-     * Throttles a cost-incurring or state-mutating AJAX action per user.
-     *
-     * Sends a JSON error and exits if the same user calls $action_key again
-     * before $seconds has elapsed. Intended as server-side backstop against
-     * accidental or scripted rapid-fire requests (e.g. double-clicks, retries).
+     * Rate-limits a cost-incurring AJAX action per user; sends a JSON error and exits
+     * if called again within $seconds (guards against double-clicks/rapid retries).
      *
      * @param string $action_key Unique key for the action being throttled.
      * @param int    $seconds    Minimum seconds between calls.
@@ -174,7 +171,8 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
     }
 
     /**
-     * AJAX proxy: list all videos in the account.
+     * AJAX proxy: list all videos in the account. Cached briefly since the browse
+     * modal and multiple video fields on one screen can all request this at once.
      */
     public function ajax_list_videos() {
         check_ajax_referer( 'nsz_cfstream_ajax', 'nonce' );
@@ -183,16 +181,16 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
         }
 
         $account_id = $this->get_cf_account_id();
-        $response   = wp_remote_get(
-            "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream",
-            array( 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
+        $this->send_cached_or_fetched_json(
+            'nsz_cfstream_cache_video_list',
+            30,
+            function () use ( $account_id ) {
+                return wp_remote_get(
+                    "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream",
+                    array( 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
+                );
+            }
         );
-
-        if ( is_wp_error( $response ) ) {
-            wp_send_json_error( 'Failed to connect to Cloudflare API.' );
-        }
-
-        $this->send_validated_json( $response );
     }
 
     /**
@@ -238,6 +236,7 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Failed to connect to Cloudflare API.' );
         }
 
+        delete_transient( 'nsz_cfstream_cache_video_list' );
         $this->send_validated_json( $response );
     }
 
@@ -327,7 +326,8 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
     }
 
     /**
-     * AJAX proxy: list the captions associated with a video.
+     * AJAX proxy: list the captions associated with a video. Cached briefly since a
+     * post with several video fields fires one of these per field on every page load.
      */
     public function ajax_list_captions() {
         check_ajax_referer( 'nsz_cfstream_ajax', 'nonce' );
@@ -337,23 +337,21 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
 
         $video_id   = $this->get_posted_video_id();
         $account_id = $this->get_cf_account_id();
-        $response   = wp_remote_get(
-            "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}/captions",
-            array( 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
+        $this->send_cached_or_fetched_json(
+            'nsz_cfstream_cache_captions_' . $video_id,
+            15,
+            function () use ( $account_id, $video_id ) {
+                return wp_remote_get(
+                    "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}/captions",
+                    array( 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
+                );
+            }
         );
-
-        if ( is_wp_error( $response ) ) {
-            wp_send_json_error( 'Failed to connect to Cloudflare API.' );
-        }
-
-        $this->send_validated_json( $response );
     }
 
     /**
-     * AJAX proxy: generate AI speech-to-text captions for a video.
-     *
-     * The video must already be fully processed (readyToStream) on Cloudflare's
-     * end before this will succeed.
+     * AJAX proxy: generate AI speech-to-text captions for a video (must already be
+     * readyToStream on Cloudflare's end).
      */
     public function ajax_generate_captions() {
         check_ajax_referer( 'nsz_cfstream_ajax', 'nonce' );
@@ -375,6 +373,7 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Failed to connect to Cloudflare API.' );
         }
 
+        delete_transient( 'nsz_cfstream_cache_captions_' . $video_id );
         $this->send_validated_json( $response );
     }
 
@@ -401,6 +400,7 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Failed to connect to Cloudflare API.' );
         }
 
+        delete_transient( 'nsz_cfstream_cache_captions_' . $video_id );
         $this->send_validated_json( $response );
     }
 
@@ -417,6 +417,38 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Invalid response from Cloudflare API.' );
         }
 
+        wp_send_json( $decoded );
+    }
+
+    /**
+     * Serves a cached response for $cache_key if present, otherwise calls $fetch()
+     * (a wp_remote_* request), caches a valid result for $ttl seconds, and sends it.
+     * Used for read-heavy, account-wide endpoints hit repeatedly in a short window
+     * (e.g. multiple video fields on one screen, or reopening the browse modal).
+     *
+     * @param string   $cache_key Transient key.
+     * @param int      $ttl       Cache lifetime in seconds.
+     * @param callable $fetch     Returns a wp_remote_* response array.
+     */
+    private function send_cached_or_fetched_json( $cache_key, $ttl, $fetch ) {
+        $cached = get_transient( $cache_key );
+        if ( false !== $cached ) {
+            wp_send_json( $cached );
+        }
+
+        $response = $fetch();
+        if ( is_wp_error( $response ) ) {
+            wp_send_json_error( 'Failed to connect to Cloudflare API.' );
+        }
+
+        $body    = wp_remote_retrieve_body( $response );
+        $decoded = json_decode( $body );
+
+        if ( $decoded === null && json_last_error() !== JSON_ERROR_NONE ) {
+            wp_send_json_error( 'Invalid response from Cloudflare API.' );
+        }
+
+        set_transient( $cache_key, $decoded, $ttl );
         wp_send_json( $decoded );
     }
 

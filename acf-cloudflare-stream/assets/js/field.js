@@ -37,17 +37,15 @@
 		return 'Unknown error';
 	}
 
-	// Cloudflare Stream video UIDs are 32 hex characters; pull one out of a stored manifest URL
-	// since the field only persists the HLS/DASH URLs, not the raw video_id.
+	// Pulls the 32-hex-char video UID out of a stored HLS/DASH URL (the field only
+	// persists the URL, not the raw ID).
 	function extractVideoId(url) {
 		const match = (url || '').match(/[0-9a-f]{32}/i);
 		return match ? match[0] : null;
 	}
 
 	function cfAjax(action, data) {
-		// Wrap in Promise.resolve() so every caller gets a real native Promise rather than
-		// jQuery's own Deferred/jqXHR implementation, which supports .then()/.catch() but
-		// never implemented .finally() — several call sites below rely on .finally().
+		// jQuery's Deferred/jqXHR never implemented .finally(), so wrap it in a real Promise.
 		return Promise.resolve($.ajax({
 			type: "POST",
 			url: ajaxurl,
@@ -57,9 +55,8 @@
 	}
 
 	/**
-	 * Uploads a file via a plain XHR POST to a pre-authorized Cloudflare URL (no auth
-	 * headers needed — the URL is already credentialed). Returns both the xhr (so the
-	 * caller can store it for abort-on-reselect) and a promise that settles on completion.
+	 * Uploads a file via XHR POST to a pre-authorized (already credentialed) URL.
+	 * Returns the xhr (for aborting) and a promise that settles on completion.
 	 */
 	function uploadFileXhr(url, file, onProgress) {
 		const xhr = new XMLHttpRequest();
@@ -94,11 +91,8 @@
 	}
 
 	/**
-	 * Repeatedly calls check() every intervalMs until it reports completion or maxAttempts
-	 * is reached, isolating the "poll on a timer" plumbing from what's actually being
-	 * checked. check() receives the attempt number and must return a Promise resolving to
-	 * either { done: true, value } once finished, or { done: false, timeoutMessage } to
-	 * keep polling.
+	 * Calls check(attempt) on an interval until it returns { done: true, value } or
+	 * maxAttempts is hit, in which case it rejects with timeoutMessage.
 	 */
 	function pollUntil(check, maxAttempts, intervalMs) {
 		function attempt(n) {
@@ -119,8 +113,7 @@
 		return attempt(1);
 	}
 
-	// Cloudflare Stream must finish encoding ("readyToStream") before captions can be generated.
-	// Poll on a short interval since there's no push notification available to the browser.
+	// Polls until Cloudflare finishes encoding (readyToStream) — captions can't start before then.
 	function waitForVideoReady(videoId, onStatusUpdate) {
 		return pollUntil(function () {
 			return cfAjax('nsz_cfstream_get_video', { video_id: videoId }).then(function (data) {
@@ -138,8 +131,8 @@
 		}, 30, 5000); // ~2.5 minutes at 5s intervals
 	}
 
-	// Polls the caption list (Cloudflare has no single-caption status endpoint) until the
-	// requested language reaches a terminal status of "ready" or "error".
+	// Polls the caption list until the language reaches "ready" or "error"
+	// (Cloudflare has no single-caption status endpoint).
 	function waitForCaptionReady(videoId, language) {
 		return pollUntil(function () {
 			return cfAjax('nsz_cfstream_list_captions', { video_id: videoId }).then(function (data) {
@@ -159,9 +152,8 @@
 	}
 
 	/**
-	 * Generates (or re-generates) Cloudflare Stream's AI auto-captions for a video and reflects
-	 * progress/result in statusArea. Safe to call for a video that already has a caption in
-	 * that language: a "ready"/"inprogress" caption is left alone, an "error" caption is deleted
+	 * Generates AI auto-captions for a video, reflecting progress in statusArea. An
+	 * existing "ready"/"inprogress" caption is left alone; an "error" one is deleted
 	 * and regenerated (Cloudflare rejects generating over an existing language).
 	 */
 	function generateCaptionsForVideo(videoId, language, statusArea) {
@@ -214,8 +206,8 @@
 		});
 	}
 
-	// Shows the current caption status for a field's configured language without starting
-	// generation; used on field load and after picking a video from the browse modal.
+	// Shows the current caption status without starting generation; used on field load
+	// and after picking a video from the browse modal.
 	function refreshCaptionStatus(cfsWrap) {
 		const statusArea = cfsWrap.find('.cloudflare-stream-captions-status');
 		const language = cfsWrap.data('captionLanguage') || 'en';
@@ -251,9 +243,8 @@
 	}
 
 	/**
-	 * Starts caption generation while managing the busy flag and button disabled state —
-	 * shared by the manual "Generate Captions" button and the automatic post-upload
-	 * trigger so neither can race the other on the same field. No-ops if already running.
+	 * Starts caption generation, managing the busy flag and button state so the manual
+	 * button and auto-trigger can't race each other. No-ops if already running.
 	 */
 	function runCaptionGeneration($field, $button, videoId, language, statusArea) {
 		if ($field.data('isGeneratingCaptions')) {
@@ -363,7 +354,7 @@
 		handleAutoplayMutedRelationship($field);
 		handlePlayScrolledIntoViewRelationship($field);
 
-		// Reflect the current caption status for whatever video is already loaded in the field.
+		// Reflect the caption status for whatever video is already loaded in the field.
 		refreshCaptionStatus($field.find('.cloudflare-stream-wrapper'));
 
 		$generateCaptions.off('click').on('click', function (e) {
@@ -598,8 +589,7 @@
 			$field.data('isUploading', true);
 			let video_id = null;
 
-			// Step 1: ask the server for a pre-authorized direct upload URL. Keeps all
-			// credentials server-side; the returned uploadURL needs no auth headers.
+			// Step 1: get a pre-authorized upload URL from the server (credentials stay server-side).
 			success_area.html('Preparing upload...').show();
 
 			cfAjax('nsz_cfstream_create_upload_url', { file_name: file.name }).catch(function () {
