@@ -118,6 +118,7 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
         add_action( 'wp_ajax_nsz_cfstream_generate_captions', array( $this, 'ajax_generate_captions' ) );
         add_action( 'wp_ajax_nsz_cfstream_list_captions',     array( $this, 'ajax_list_captions' ) );
         add_action( 'wp_ajax_nsz_cfstream_delete_caption',    array( $this, 'ajax_delete_caption' ) );
+        add_action( 'wp_ajax_nsz_cfstream_upload_caption',    array( $this, 'ajax_upload_caption_file' ) );
 
         parent::__construct();
     }
@@ -156,6 +157,39 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
     }
 
     /**
+     * Performs a Cloudflare Stream API request for the configured account, with auth
+     * headers and a standard timeout already applied. Every AJAX proxy method was
+     * separately rebuilding this same URL/headers/timeout boilerplate; this is the
+     * single place that does it.
+     *
+     * @param string $method 'GET', 'POST', 'PUT', or 'DELETE'.
+     * @param string $path   Appended after the account's /stream base, e.g.
+     *                       "/{$video_id}/captions/{$language}". Empty for the
+     *                       account's video list itself.
+     * @param array  $args   Extra wp_remote_request() args, e.g. 'body' or additional
+     *                       'headers' (merged with, not replacing, the auth headers).
+     * @return array|WP_Error
+     */
+    private function cf_request( $method, $path, $args = array() ) {
+        $account_id = $this->get_cf_account_id();
+        $headers    = $this->get_cf_auth_headers();
+        if ( ! empty( $args['headers'] ) ) {
+            $headers = array_merge( $headers, $args['headers'] );
+        }
+
+        $request_args = array_merge(
+            array( 'timeout' => 30 ),
+            $args,
+            array(
+                'method'  => $method,
+                'headers' => $headers,
+            )
+        );
+
+        return wp_remote_request( "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream{$path}", $request_args );
+    }
+
+    /**
      * Rate-limits a cost-incurring AJAX action per user; sends a JSON error and exits
      * if called again within $seconds (guards against double-clicks/rapid retries).
      *
@@ -180,15 +214,11 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Unauthorized', 403 );
         }
 
-        $account_id = $this->get_cf_account_id();
         $this->send_cached_or_fetched_json(
             'nsz_cfstream_cache_video_list',
             30,
-            function () use ( $account_id ) {
-                return wp_remote_get(
-                    "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream",
-                    array( 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
-                );
+            function () {
+                return $this->cf_request( 'GET', '' );
             }
         );
     }
@@ -202,12 +232,8 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Unauthorized', 403 );
         }
 
-        $video_id   = $this->get_posted_video_id();
-        $account_id = $this->get_cf_account_id();
-        $response   = wp_remote_get(
-            "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}",
-            array( 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
-        );
+        $video_id = $this->get_posted_video_id();
+        $response = $this->cf_request( 'GET', "/{$video_id}" );
 
         if ( is_wp_error( $response ) ) {
             wp_send_json_error( 'Failed to connect to Cloudflare API.' );
@@ -225,18 +251,16 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Unauthorized', 403 );
         }
 
-        $video_id   = $this->get_posted_video_id();
-        $account_id = $this->get_cf_account_id();
-        $response   = wp_remote_request(
-            "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}",
-            array( 'method' => 'DELETE', 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
-        );
+        $video_id = $this->get_posted_video_id();
+        $this->throttle_ajax_action( 'delete_video_' . $video_id, 5 );
+        $response = $this->cf_request( 'DELETE', "/{$video_id}" );
 
         if ( is_wp_error( $response ) ) {
             wp_send_json_error( 'Failed to connect to Cloudflare API.' );
         }
 
         delete_transient( 'nsz_cfstream_cache_video_list' );
+        $this->delete_caption_attachment( $video_id );
         $this->send_validated_json( $response );
     }
 
@@ -253,25 +277,16 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
         }
         $this->throttle_ajax_action( 'create_upload_url', 2 );
 
-        $account_id = $this->get_cf_account_id();
-
         $body = array( 'maxDurationSeconds' => 21600 );
         $file_name = sanitize_file_name( $_POST['file_name'] ?? '' );
         if ( ! empty( $file_name ) ) {
             $body['meta'] = array( 'name' => substr( $file_name, 0, 255 ) );
         }
 
-        $response   = wp_remote_post(
-            "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/direct_upload",
-            array(
-                'headers' => array_merge(
-                    $this->get_cf_auth_headers(),
-                    array( 'Content-Type' => 'application/json' )
-                ),
-                'body'    => json_encode( $body ),
-                'timeout' => 30,
-            )
-        );
+        $response = $this->cf_request( 'POST', '/direct_upload', array(
+            'headers' => array( 'Content-Type' => 'application/json' ),
+            'body'    => json_encode( $body ),
+        ) );
 
         if ( is_wp_error( $response ) ) {
             wp_send_json_error( 'Failed to connect to Cloudflare API.' );
@@ -335,16 +350,15 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Unauthorized', 403 );
         }
 
-        $video_id   = $this->get_posted_video_id();
-        $account_id = $this->get_cf_account_id();
+        $video_id = $this->get_posted_video_id();
         $this->send_cached_or_fetched_json(
             'nsz_cfstream_cache_captions_' . $video_id,
             15,
-            function () use ( $account_id, $video_id ) {
-                return wp_remote_get(
-                    "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}/captions",
-                    array( 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
-                );
+            function () use ( $video_id ) {
+                return $this->cf_request( 'GET', "/{$video_id}/captions" );
+            },
+            function ( $decoded ) use ( $video_id ) {
+                return $this->attach_caption_file_info( $decoded, $video_id );
             }
         );
     }
@@ -359,15 +373,11 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Unauthorized', 403 );
         }
 
-        $video_id   = $this->get_posted_video_id();
-        $language   = $this->get_posted_caption_language();
+        $video_id = $this->get_posted_video_id();
+        $language = $this->get_posted_caption_language();
         $this->throttle_ajax_action( 'generate_captions_' . $video_id . '_' . $language, 10 );
 
-        $account_id = $this->get_cf_account_id();
-        $response   = wp_remote_post(
-            "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}/captions/{$language}/generate",
-            array( 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
-        );
+        $response = $this->cf_request( 'POST', "/{$video_id}/captions/{$language}/generate" );
 
         if ( is_wp_error( $response ) ) {
             wp_send_json_error( 'Failed to connect to Cloudflare API.' );
@@ -386,22 +396,205 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
             wp_send_json_error( 'Unauthorized', 403 );
         }
 
-        $video_id   = $this->get_posted_video_id();
-        $language   = $this->get_posted_caption_language();
+        $video_id = $this->get_posted_video_id();
+        $language = $this->get_posted_caption_language();
         $this->throttle_ajax_action( 'delete_caption_' . $video_id . '_' . $language, 5 );
 
-        $account_id = $this->get_cf_account_id();
-        $response   = wp_remote_request(
-            "https://api.cloudflare.com/client/v4/accounts/{$account_id}/stream/{$video_id}/captions/{$language}",
-            array( 'method' => 'DELETE', 'headers' => $this->get_cf_auth_headers(), 'timeout' => 30 )
-        );
+        $response = $this->cf_request( 'DELETE', "/{$video_id}/captions/{$language}" );
 
         if ( is_wp_error( $response ) ) {
             wp_send_json_error( 'Failed to connect to Cloudflare API.' );
         }
 
         delete_transient( 'nsz_cfstream_cache_captions_' . $video_id );
+        $this->delete_caption_attachment( $video_id );
         $this->send_validated_json( $response );
+    }
+
+    /**
+     * AJAX proxy: upload a .vtt caption file for a video, in the site-wide caption
+     * language. Cloudflare treats this as create-or-replace for that language, so it
+     * always takes priority over (and silently replaces) any existing AI-generated
+     * caption for the same language — no separate "priority" logic is needed here.
+     */
+    public function ajax_upload_caption_file() {
+        check_ajax_referer( 'nsz_cfstream_ajax', 'nonce' );
+        if ( ! current_user_can( 'upload_files' ) ) {
+            wp_send_json_error( 'Unauthorized', 403 );
+        }
+
+        $video_id = $this->get_posted_video_id();
+        $post_id  = absint( $_POST['post_id'] ?? 0 );
+        if ( $post_id && ! current_user_can( 'edit_post', $post_id ) ) {
+            wp_send_json_error( 'Unauthorized', 403 );
+        }
+        $this->throttle_ajax_action( 'upload_caption_' . $video_id, 5 );
+
+        if ( empty( $_FILES['file'] ) || ! is_uploaded_file( $_FILES['file']['tmp_name'] ) || $_FILES['file']['error'] !== UPLOAD_ERR_OK ) {
+            wp_send_json_error( 'No .vtt file was uploaded.', 400 );
+        }
+
+        $max_bytes = 2 * 1024 * 1024; // generous for a text-based .vtt file
+        if ( $_FILES['file']['size'] > $max_bytes ) {
+            wp_send_json_error( 'The .vtt file is too large (2MB max).', 400 );
+        }
+
+        $original_name = sanitize_file_name( $_FILES['file']['name'] );
+        if ( strtolower( pathinfo( $original_name, PATHINFO_EXTENSION ) ) !== 'vtt' ) {
+            wp_send_json_error( 'Please upload a .vtt caption file.', 400 );
+        }
+
+        $contents = file_get_contents( $_FILES['file']['tmp_name'] );
+        if ( $contents === false ) {
+            wp_send_json_error( 'That file does not look like a valid .vtt caption file.', 400 );
+        }
+
+        // A leading UTF-8 BOM is valid per the WebVTT spec (and the default save
+        // behavior of several Windows text editors), but isn't whitespace, so it
+        // wouldn't be stripped by ltrim() alone — only strip it for this check; the
+        // original bytes are still what gets uploaded and stored.
+        $content_for_check = preg_replace( '/^\xEF\xBB\xBF/', '', $contents );
+        if ( ! str_starts_with( ltrim( $content_for_check ), 'WEBVTT' ) ) {
+            wp_send_json_error( 'That file does not look like a valid .vtt caption file.', 400 );
+        }
+
+        $language = $this->get_global_caption_language();
+
+        list( $body, $boundary ) = $this->build_multipart_file_body( 'file', $original_name, $contents, 'text/vtt' );
+
+        $response = $this->cf_request( 'PUT', "/{$video_id}/captions/{$language}", array(
+            'headers' => array( 'Content-Type' => 'multipart/form-data; boundary=' . $boundary ),
+            'body'    => $body,
+        ) );
+
+        if ( is_wp_error( $response ) ) {
+            wp_send_json_error( 'Failed to connect to Cloudflare API.' );
+        }
+
+        delete_transient( 'nsz_cfstream_cache_captions_' . $video_id );
+        $this->save_caption_attachment( $video_id, $post_id, $original_name, $contents );
+        $this->send_validated_json( $response );
+    }
+
+    /**
+     * Builds a single-file multipart/form-data request body, since WordPress's HTTP
+     * API has no built-in helper for file uploads (unlike curl's -F).
+     *
+     * @param string $field_name Form field name Cloudflare expects the file under.
+     * @param string $filename   Filename to report in the request.
+     * @param string $content    Raw file contents.
+     * @param string $mime_type  Content-Type for the file part.
+     * @return array{0: string, 1: string} [ $body, $boundary ]
+     */
+    private function build_multipart_file_body( $field_name, $filename, $content, $mime_type ) {
+        $boundary = wp_generate_password( 24, false );
+        $body  = "--{$boundary}\r\n";
+        $body .= "Content-Disposition: form-data; name=\"{$field_name}\"; filename=\"{$filename}\"\r\n";
+        $body .= "Content-Type: {$mime_type}\r\n\r\n";
+        $body .= $content . "\r\n";
+        $body .= "--{$boundary}--\r\n";
+        return array( $body, $boundary );
+    }
+
+    /**
+     * Cloudflare's caption API has no concept of filename, uploader, or upload time —
+     * so a copy of the file is kept in the Media Library (keyed to the video via post
+     * meta) purely as a papertrail, independent of Cloudflare's own copy. Replaces any
+     * previous attachment for this video, so re-uploads don't pile up as orphans.
+     */
+    private function save_caption_attachment( $video_id, $post_id, $filename, $contents ) {
+        $this->delete_caption_attachment( $video_id );
+
+        $upload = wp_upload_bits( $filename, null, $contents );
+        if ( ! empty( $upload['error'] ) ) {
+            return; // non-fatal: the Cloudflare upload already succeeded without this
+        }
+
+        $attachment_id = wp_insert_attachment(
+            array(
+                'post_mime_type' => 'text/vtt',
+                'post_title'     => sanitize_file_name( $filename ),
+                'post_status'    => 'inherit',
+                'post_parent'    => $post_id,
+            ),
+            $upload['file']
+        );
+
+        if ( is_wp_error( $attachment_id ) || ! $attachment_id ) {
+            return;
+        }
+
+        update_post_meta( $attachment_id, '_nsz_cfstream_video_id', $video_id );
+
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+        wp_update_attachment_metadata( $attachment_id, wp_generate_attachment_metadata( $attachment_id, $upload['file'] ) );
+    }
+
+    /**
+     * Looks up the Media Library attachment (if any) tracking the currently uploaded
+     * caption file for a video. Returns 0 if none exists (e.g. the active caption is
+     * AI-generated, or no caption exists at all).
+     *
+     * @return int
+     */
+    private function get_caption_attachment_id( $video_id ) {
+        $existing = get_posts(
+            array(
+                'post_type'      => 'attachment',
+                'posts_per_page' => 1,
+                'meta_key'       => '_nsz_cfstream_video_id',
+                'meta_value'     => $video_id,
+                'fields'         => 'ids',
+            )
+        );
+        return $existing ? (int) $existing[0] : 0;
+    }
+
+    /**
+     * Deletes the Media Library attachment (if any) tracking a video's uploaded
+     * caption file. Called before a replacement upload, when a caption is removed, and
+     * when its video is deleted, so none are left orphaned.
+     */
+    private function delete_caption_attachment( $video_id ) {
+        $attachment_id = $this->get_caption_attachment_id( $video_id );
+        if ( $attachment_id ) {
+            wp_delete_attachment( $attachment_id, true );
+        }
+    }
+
+    /**
+     * Merges papertrail info (filename, relative upload time) from the Media Library
+     * into the non-generated caption in a list_captions response, since Cloudflare's
+     * own API has no concept of either.
+     */
+    private function attach_caption_file_info( $decoded, $video_id ) {
+        if ( empty( $decoded->success ) || empty( $decoded->result ) || ! is_array( $decoded->result ) ) {
+            return $decoded;
+        }
+
+        $attachment_id = $this->get_caption_attachment_id( $video_id );
+        if ( ! $attachment_id ) {
+            return $decoded;
+        }
+
+        $attachment = get_post( $attachment_id );
+        if ( ! $attachment ) {
+            return $decoded;
+        }
+
+        $file_info = array(
+            'filename' => get_the_title( $attachment ),
+            'ago'      => human_time_diff( get_post_time( 'U', true, $attachment ) ),
+            'url'      => wp_get_attachment_url( $attachment_id ),
+        );
+
+        foreach ( $decoded->result as $caption ) {
+            if ( empty( $caption->generated ) ) {
+                $caption->file = $file_info;
+            }
+        }
+
+        return $decoded;
     }
 
     /**
@@ -410,7 +603,19 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
      * @param array $response A wp_remote_* response array.
      */
     private function send_validated_json( $response ) {
-        $body    = wp_remote_retrieve_body( $response );
+        $body = wp_remote_retrieve_body( $response );
+
+        // Some Cloudflare endpoints (e.g. video delete) return a 2xx with a genuinely
+        // empty body on success, rather than the usual {result,success,...} envelope —
+        // without this, a successful deletion was misreported as an API error.
+        if ( $body === '' ) {
+            $code = wp_remote_retrieve_response_code( $response );
+            if ( $code >= 200 && $code < 300 ) {
+                wp_send_json( array( 'success' => true, 'result' => null, 'errors' => array(), 'messages' => array() ) );
+            }
+            wp_send_json_error( 'Empty response from Cloudflare API.' );
+        }
+
         $decoded = json_decode( $body );
 
         if ( $decoded === null && json_last_error() !== JSON_ERROR_NONE ) {
@@ -422,15 +627,19 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
 
     /**
      * Serves a cached response for $cache_key if present, otherwise calls $fetch()
-     * (a wp_remote_* request), caches a valid result for $ttl seconds, and sends it.
-     * Used for read-heavy, account-wide endpoints hit repeatedly in a short window
-     * (e.g. multiple video fields on one screen, or reopening the browse modal).
+     * (a wp_remote_* request), optionally runs $transform over the decoded result,
+     * caches it for $ttl seconds, and sends it. Used for read-heavy, account-wide
+     * endpoints hit repeatedly in a short window (e.g. multiple video fields on one
+     * screen, or reopening the browse modal).
      *
-     * @param string   $cache_key Transient key.
-     * @param int      $ttl       Cache lifetime in seconds.
-     * @param callable $fetch     Returns a wp_remote_* response array.
+     * @param string        $cache_key Transient key.
+     * @param int           $ttl       Cache lifetime in seconds.
+     * @param callable      $fetch     Returns a wp_remote_* response array.
+     * @param callable|null $transform Optional. Receives/returns the decoded response,
+     *                                 applied before caching (e.g. to merge in local data
+     *                                 Cloudflare's own response doesn't have).
      */
-    private function send_cached_or_fetched_json( $cache_key, $ttl, $fetch ) {
+    private function send_cached_or_fetched_json( $cache_key, $ttl, $fetch, $transform = null ) {
         $cached = get_transient( $cache_key );
         if ( false !== $cached ) {
             wp_send_json( $cached );
@@ -446,6 +655,10 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
 
         if ( $decoded === null && json_last_error() !== JSON_ERROR_NONE ) {
             wp_send_json_error( 'Invalid response from Cloudflare API.' );
+        }
+
+        if ( $transform ) {
+            $decoded = $transform( $decoded );
         }
 
         set_transient( $cache_key, $decoded, $ttl );
@@ -771,9 +984,27 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
 						</div>
 					</div>
 
-					<div class="cloudflare-video-captions-action">
-						<button class="nsz-cloudflare-stream-generate-captions button-secondary" type="button">Generate Captions</button>
-						<span class="cloudflare-stream-captions-status" role="status" aria-live="polite"></span>
+					<div class="cloudflare-video-captions">
+						<h4>Video Captions</h4>
+
+						<div class="cloudflare-video-captions-action">
+							<button class="nsz-cloudflare-stream-generate-captions button-primary" type="button">Generate Captions</button>
+
+							<label class="nsz-cloudflare-stream-upload-caption-label button-primary">
+								Upload .vtt File
+								<input
+										type="file"
+										class="nsz-cloudflare-stream-upload-caption"
+										accept=".vtt,text/vtt"
+								/>
+							</label>
+
+							<button class="nsz-cloudflare-stream-remove-caption button-primary" type="button" style="display:none;">Remove Captions</button>
+
+							<span class="spinner cloudflare-stream-captions-spinner" aria-hidden="true"></span>
+
+							<span class="cloudflare-stream-captions-status" role="status" aria-live="polite"></span>
+						</div>
 					</div>
 
 				</div>
@@ -833,21 +1064,26 @@ class nsz_design_video_field_acf_field_cloudflare_stream extends \acf_field {
      * @return void
      */
     public function input_admin_enqueue_scripts() {
-        $url     = plugin_dir_url( __FILE__ );
-        $version = $this->env['version'];
+        $url  = plugin_dir_url( __FILE__ );
+        $dir  = plugin_dir_path( __FILE__ );
+        // Busts the browser cache on every file edit during development, rather than
+        // only on a plugin version bump — static asset changes were otherwise served
+        // stale until a hard refresh.
+        $js_version  = filemtime( $dir . 'assets/js/field.js' );
+        $css_version = filemtime( $dir . 'assets/css/field.css' );
 
         wp_register_script(
                 'nsz-cloudflare-stream',
                 "{$url}assets/js/field.js",
                 array( 'acf-input' ),
-                $version
+                $js_version
         );
 
         wp_register_style(
                 'nsz-cloudflare-stream',
                 "{$url}assets/css/field.css",
                 array( 'acf-input' ),
-                $version
+                $css_version
         );
 
         wp_enqueue_script( 'nsz-cloudflare-stream' );

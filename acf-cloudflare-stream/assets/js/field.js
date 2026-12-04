@@ -27,6 +27,20 @@
 		return true;
 	}
 
+	function validateVttFile(file, error_area) {
+		if (!/\.vtt$/i.test(file.name || '')) {
+			error_area.html('Please upload a .vtt caption file.').show();
+			return false;
+		}
+
+		const maxSize = 1024 * 1024 * 2; // 2MB
+		if (file.size > maxSize) {
+			error_area.html('The .vtt file is too large (2MB max).').show();
+			return false;
+		}
+		return true;
+	}
+
 	/**
 	 * Extract a human-readable error from a Cloudflare API response object.
 	 */
@@ -44,12 +58,48 @@
 		return match ? match[0] : null;
 	}
 
+	// Derives the shared caption-UI context (wrapper, status area, generate/remove
+	// buttons, configured language, video UID) from any element inside a
+	// cloudflare_stream field instance. Used everywhere these are needed so nothing
+	// re-derives the same values independently.
+	function getCaptionContext(el) {
+		const cfsWrap = $(el).closest('.cloudflare-stream-wrapper');
+		return {
+			cfsWrap: cfsWrap,
+			statusArea: cfsWrap.find('.cloudflare-stream-captions-status'),
+			generateButton: cfsWrap.find('.nsz-cloudflare-stream-generate-captions'),
+			removeButton: cfsWrap.find('.nsz-cloudflare-stream-remove-caption'),
+			language: cfsWrap.data('captionLanguage') || 'en',
+			videoId: extractVideoId(cfsWrap.find('.data-hls').val()),
+		};
+	}
+
 	function cfAjax(action, data) {
 		// jQuery's Deferred/jqXHR never implemented .finally(), so wrap it in a real Promise.
 		return Promise.resolve($.ajax({
 			type: "POST",
 			url: ajaxurl,
 			data: Object.assign({ action: action, nonce: nsz_cloudflare_stream.nonce }, data || {}),
+			timeout: 30000,
+		}));
+	}
+
+	// Same as cfAjax, but posts a file as multipart/form-data instead of JSON-ish fields.
+	function cfAjaxUpload(action, data, file) {
+		const formData = new FormData();
+		formData.append('action', action);
+		formData.append('nonce', nsz_cloudflare_stream.nonce);
+		Object.keys(data || {}).forEach(function (key) {
+			formData.append(key, data[key]);
+		});
+		formData.append('file', file);
+
+		return Promise.resolve($.ajax({
+			type: "POST",
+			url: ajaxurl,
+			data: formData,
+			processData: false,
+			contentType: false,
 			timeout: 30000,
 		}));
 	}
@@ -131,8 +181,11 @@
 		}, 30, 5000); // ~2.5 minutes at 5s intervals
 	}
 
-	// Polls the caption list until the language reaches "ready" or "error"
-	// (Cloudflare has no single-caption status endpoint).
+	// Polls the caption list until the language reaches "ready" or "error". Cloudflare
+	// has no single-caption status endpoint and — unlike video encoding — no
+	// percentage or other granular progress field for caption generation at all, so
+	// there's no honest progress signal to surface here beyond the static message
+	// already shown by the caller.
 	function waitForCaptionReady(videoId, language) {
 		return pollUntil(function () {
 			return cfAjax('nsz_cfstream_list_captions', { video_id: videoId }).then(function (data) {
@@ -182,7 +235,7 @@
 
 			const removeExisting = existing
 				? cfAjax('nsz_cfstream_delete_caption', { video_id: videoId, language: language })
-				: $.Deferred().resolve().promise();
+				: Promise.resolve();
 
 			return removeExisting.then(function () {
 				statusArea.text('Generating captions...');
@@ -194,12 +247,13 @@
 				return waitForCaptionReady(videoId, language);
 			});
 		}).then(function (caption) {
-			if (caption.status === 'error') {
-				statusArea.addClass('error').text('Caption generation failed. Please try again.');
-			} else {
-				statusArea.addClass('ready').text('Captions ready: ' + caption.label + '.');
-			}
-			return caption;
+			// Let refreshCaptionStatus render the final state — a single source of truth
+			// for status text, instead of duplicating its formatting here. Chained (not
+			// fire-and-forget) so the button/spinner state in runCaptionGeneration's
+			// finally() doesn't flicker ahead of it.
+			return refreshCaptionStatus(statusArea.closest('.cloudflare-stream-wrapper')).then(function () {
+				return caption;
+			});
 		}).catch(function (error) {
 			console.error('Caption generation error:', error);
 			statusArea.addClass('error').text((error && error.message) || 'Error generating captions.').show();
@@ -209,18 +263,18 @@
 	// Shows the current caption status without starting generation; used on field load
 	// and after picking a video from the browse modal.
 	function refreshCaptionStatus(cfsWrap) {
-		const statusArea = cfsWrap.find('.cloudflare-stream-captions-status');
-		const language = cfsWrap.data('captionLanguage') || 'en';
-		const videoId = extractVideoId(cfsWrap.find('.data-hls').val());
+		const { statusArea, generateButton, removeButton, language, videoId } = getCaptionContext(cfsWrap);
 
 		if (!videoId) {
 			statusArea.hide();
-			return;
+			removeButton.hide();
+			return Promise.resolve();
 		}
 
-		cfAjax('nsz_cfstream_list_captions', { video_id: videoId }).then(function (data) {
+		return cfAjax('nsz_cfstream_list_captions', { video_id: videoId }).then(function (data) {
 			if (!data || !data.success) {
 				statusArea.hide();
+				removeButton.hide();
 				return;
 			}
 
@@ -228,35 +282,71 @@
 			const existing = captions.find(function (c) { return c.language === language; });
 
 			if (!existing) {
-				statusArea.removeClass('error ready').text('No captions generated yet.').show();
+				statusArea.removeClass('error ready').text('').hide();
+				removeButton.hide();
+				generateButton.show();
 				return;
 			}
 
-			statusArea
-				.toggleClass('ready', existing.status === 'ready')
-				.toggleClass('error', existing.status === 'error')
-				.text('Captions: ' + existing.label + ' (' + existing.status + ').')
-				.show();
-		}).catch(function () {
+			// An uploaded .vtt file always takes priority: Cloudflare already enforces this
+			// server-side (uploading replaces any generated caption for the language), so
+			// here we just hide Generate while one is active, so it can't be clobbered by
+			// accident — Remove Captions is the only way to clear it.
+			const isUploadedAndReady = existing.status === 'ready' && !existing.generated;
+
+			statusArea.toggleClass('ready', existing.status === 'ready').toggleClass('error', existing.status === 'error');
+
+			if (isUploadedAndReady && existing.file) {
+				// Uploads are synchronous and always "ready" by the time they're listed, so
+				// just identify the file — Cloudflare's own label/status wording (used below
+				// for the generated path) would be redundant here.
+				statusArea.html(
+					'<a href="' + existing.file.url + '" target="_blank" rel="noopener">' +
+					sanitizeHTML(existing.file.filename) + '</a> (' + sanitizeHTML(existing.file.ago) + ' ago)'
+				);
+			} else {
+				statusArea.text(existing.label + ' (' + existing.status + ')');
+			}
+
+			statusArea.show();
+			removeButton.show();
+			generateButton.toggle(!isUploadedAndReady);
+		}).catch(function (error) {
+			console.error('Caption status error:', error);
 			statusArea.hide();
+			removeButton.hide();
 		});
 	}
 
+	// Toggles the shared WP-core spinner and disables all three caption actions at once,
+	// so generate/upload/remove can't race each other and the UI always shows something
+	// is in progress.
+	function setCaptionsBusy(cfsWrap, isBusy) {
+		cfsWrap.find('.cloudflare-stream-captions-spinner').toggleClass('is-active', isBusy);
+		cfsWrap.find('.nsz-cloudflare-stream-generate-captions').prop('disabled', isBusy);
+		cfsWrap.find('.nsz-cloudflare-stream-remove-caption').prop('disabled', isBusy);
+		cfsWrap.find('.nsz-cloudflare-stream-upload-caption').prop('disabled', isBusy);
+		cfsWrap.find('.nsz-cloudflare-stream-upload-caption-label').toggleClass('is-disabled', isBusy);
+	}
+
 	/**
-	 * Starts caption generation, managing the busy flag and button state so the manual
-	 * button and auto-trigger can't race each other. No-ops if already running.
+	 * Starts caption generation, managing the busy flag so the manual button and the
+	 * auto-trigger-after-upload can't race each other. No-ops if already running.
+	 * setCaptionsBusy already disables the Generate button itself, so this doesn't
+	 * need its own button reference.
 	 */
-	function runCaptionGeneration($field, $button, videoId, language, statusArea) {
+	function runCaptionGeneration($field, videoId, language, statusArea) {
 		if ($field.data('isGeneratingCaptions')) {
 			return;
 		}
 
+		const cfsWrap = statusArea.closest('.cloudflare-stream-wrapper');
 		$field.data('isGeneratingCaptions', true);
-		$button.prop('disabled', true);
+		setCaptionsBusy(cfsWrap, true);
 
 		generateCaptionsForVideo(videoId, language, statusArea).finally(function () {
 			$field.data('isGeneratingCaptions', false);
-			$button.prop('disabled', false);
+			setCaptionsBusy(cfsWrap, false);
 		});
 	}
 
@@ -348,6 +438,8 @@
 		const $browseModal = $field.find('.nsz-cloudflare-stream-browse-modal');
 		const $clearVideo = $field.find('.nsz-cloudflare-stream-clear-video');
 		const $generateCaptions = $field.find('.nsz-cloudflare-stream-generate-captions');
+		const $uploadCaption = $field.find('.nsz-cloudflare-stream-upload-caption');
+		const $removeCaption = $field.find('.nsz-cloudflare-stream-remove-caption');
 
 		$fileInput.off('change');
 
@@ -360,18 +452,76 @@
 		$generateCaptions.off('click').on('click', function (e) {
 			e.preventDefault();
 
-			const $button = $(this);
-			const cfs_wrap = $button.closest('.cloudflare-stream-wrapper');
-			const status_area = cfs_wrap.find('.cloudflare-stream-captions-status');
-			const language = cfs_wrap.data('captionLanguage') || 'en';
-			const video_id = extractVideoId(cfs_wrap.find('.data-hls').val());
-
-			if (!video_id) {
-				status_area.addClass('error').text('No uploaded video found to generate captions for.').show();
+			const ctx = getCaptionContext(this);
+			if (!ctx.videoId) {
+				ctx.statusArea.addClass('error').text('No uploaded video found to generate captions for.').show();
 				return;
 			}
 
-			runCaptionGeneration($field, $button, video_id, language, status_area);
+			runCaptionGeneration($field, ctx.videoId, ctx.language, ctx.statusArea);
+		});
+
+		// Uploading a .vtt file always takes priority: Cloudflare replaces any existing
+		// (e.g. generated) caption for the language as soon as the upload succeeds.
+		$uploadCaption.off('change').on('change', function (e) {
+			const input = this;
+			const file = input.files && input.files[0];
+			if (!file) {
+				return;
+			}
+
+			const ctx = getCaptionContext(input);
+
+			if (!ctx.videoId) {
+				ctx.statusArea.addClass('error').text('No uploaded video found to attach captions to.').show();
+				input.value = '';
+				return;
+			}
+
+			if (!validateVttFile(file, ctx.statusArea)) {
+				input.value = '';
+				return;
+			}
+
+			setCaptionsBusy(ctx.cfsWrap, true);
+			ctx.statusArea.removeClass('error ready').text('Uploading ' + sanitizeHTML(file.name) + '...').show();
+
+			cfAjaxUpload('nsz_cfstream_upload_caption', { video_id: ctx.videoId, post_id: $('#post_ID').val() || 0 }, file).then(function (data) {
+				if (!data || !data.success) {
+					throw new Error(cfErrorMessage(data));
+				}
+				return refreshCaptionStatus(ctx.cfsWrap);
+			}).catch(function (error) {
+				console.error('Caption upload error:', error);
+				ctx.statusArea.addClass('error').text((error && error.message) || 'Error uploading captions.').show();
+			}).finally(function () {
+				setCaptionsBusy(ctx.cfsWrap, false);
+				input.value = '';
+			});
+		});
+
+		$removeCaption.off('click').on('click', function (e) {
+			e.preventDefault();
+
+			const ctx = getCaptionContext(this);
+			if (!ctx.videoId) {
+				return;
+			}
+
+			setCaptionsBusy(ctx.cfsWrap, true);
+			ctx.statusArea.removeClass('error ready').text('Removing captions...').show();
+
+			cfAjax('nsz_cfstream_delete_caption', { video_id: ctx.videoId, language: ctx.language }).then(function (data) {
+				if (!data || !data.success) {
+					throw new Error(cfErrorMessage(data));
+				}
+				return refreshCaptionStatus(ctx.cfsWrap);
+			}).catch(function (error) {
+				console.error('Caption removal error:', error);
+				ctx.statusArea.addClass('error').text((error && error.message) || 'Error removing captions.').show();
+			}).finally(function () {
+				setCaptionsBusy(ctx.cfsWrap, false);
+			});
 		});
 
 		// Delete a video via WP AJAX proxy
@@ -636,16 +786,9 @@
 
 				handleAutoplayMutedRelationship($field);
 
-				const cfs_wrap_for_captions = $field.find('.cloudflare-stream-wrapper');
-				if (cfs_wrap_for_captions.data('enableAutoCaptions') == 1) {
-					const language = cfs_wrap_for_captions.data('captionLanguage') || 'en';
-					runCaptionGeneration(
-						$field,
-						$field.find('.nsz-cloudflare-stream-generate-captions'),
-						video_id,
-						language,
-						cfs_wrap_for_captions.find('.cloudflare-stream-captions-status')
-					);
+				const captionCtx = getCaptionContext($field.find('.cloudflare-stream-wrapper'));
+				if (captionCtx.cfsWrap.data('enableAutoCaptions') == 1) {
+					runCaptionGeneration($field, video_id, captionCtx.language, captionCtx.statusArea);
 				}
 			}).catch(function (error) {
 				progress_wrap.hide();

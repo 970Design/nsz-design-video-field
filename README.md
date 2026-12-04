@@ -22,6 +22,8 @@ An Advanced Custom Fields (ACF) Field for Cloudflare Stream that allows you to u
 - Get HLS and Dash manifests for streaming
 - Generate thumbnails and preview URLs
 - Configure basic video options (loop, autoplay, mute, controls)
+- Captions: generate automatically via Cloudflare's AI speech-to-text, or upload your
+  own .vtt file per video — an uploaded file always takes priority over a generated one
 - Integration with ACF fields
 
 ## Returned Data

@@ -91,26 +91,90 @@
     margin-bottom: 1rem;
 }
 
+.acf-field-cloudflare-stream .cloudflare-video-captions {
+    margin-top: 1.5rem;
+    padding-top: 1.25rem;
+    border-top: 1px solid var(--nsz-design-video-light-grey);
+}
+
+.acf-field-cloudflare-stream .cloudflare-video-captions h4 {
+    margin: 0 0 .75rem;
+}
+
 .acf-field-cloudflare-stream .cloudflare-video-captions-action {
     display: flex;
     align-items: center;
     gap: .75rem;
-    margin-top: .5rem;
+    flex-wrap: wrap;
 }
 
-.acf-field-cloudflare-stream .cloudflare-stream-captions-status {
-    font-size: .8rem;
+/* button-primary matches the Browse/Clear Video buttons above — these three read as a
+   single, equally-weighted set of actions rather than looking like an afterthought. */
+.acf-field-cloudflare-stream .nsz-cloudflare-stream-upload-caption-label {
+    position: relative;
+    cursor: pointer;
+}
+
+.acf-field-cloudflare-stream .nsz-cloudflare-stream-upload-caption-label.is-disabled {
+    opacity: .6;
+    pointer-events: none;
+}
+
+/* Visually hidden, not display:none/hidden — the input stays focusable and reachable by
+   keyboard (hidden/display:none removes it from the tab order entirely), while the label
+   provides the visible button look. */
+.acf-field-cloudflare-stream .nsz-cloudflare-stream-upload-caption {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+.acf-field-cloudflare-stream .nsz-cloudflare-stream-upload-caption-label:focus-within {
+    outline: 2px solid var(--nsz-design-video-blue);
+    outline-offset: 2px;
+}
+
+.acf-field-cloudflare-stream .cloudflare-stream-captions-spinner {
+    float: none;
+    margin: 0;
     display: none;
 }
 
+.acf-field-cloudflare-stream .cloudflare-stream-captions-spinner.is-active {
+    display: inline-block;
+}
+
+/* A compact badge rather than a full status line — sits inline with the buttons since
+   there's little to say once a caption exists: just what it is and how fresh it is. */
+.acf-field-cloudflare-stream .cloudflare-stream-captions-status {
+    display: none;
+    font-size: .75rem;
+    padding: .3rem .75rem;
+    border-radius: 999px;
+    background: var(--nsz-design-video-light-grey);
+    color: #3c434a;
+}
+
+.acf-field-cloudflare-stream .cloudflare-stream-captions-status a {
+    color: inherit;
+    font-weight: 700;
+    text-decoration: underline;
+}
+
 .acf-field-cloudflare-stream .cloudflare-stream-captions-status.ready {
+    background: #e6f4ea;
     color: var(--nsz-design-video-green);
-    font-weight: bold;
 }
 
 .acf-field-cloudflare-stream .cloudflare-stream-captions-status.error {
+    background: #fbe9e9;
     color: var(--nsz-design-video-red);
-    font-weight: bold;
 }
 
 .settings_page_nsz_design_video_field_settings #wpcontent {
